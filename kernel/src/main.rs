@@ -3,8 +3,11 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
 mod cpu;
 mod limine;
+mod mem;
 #[cfg(feature = "selftest")]
 mod qemu;
 #[cfg(feature = "selftest")]
@@ -22,6 +25,7 @@ extern "C" fn kmain() -> ! {
         "bootloader does not support Limine base revision 6"
     );
     cpu::init();
+    mem::init();
 
     #[cfg(feature = "selftest")]
     selftest::run();
