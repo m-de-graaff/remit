@@ -56,7 +56,25 @@ if (-not $libDir) {
     throw 'setup-windows: no Visual Studio install has the x64 C++ libraries. Open Visual Studio Installer, choose Modify, and add the workload "Desktop development with C++".'
 }
 
-Set-Content $localConfig "# Written by tools/setup-windows.ps1. Not committed.`n[env]`nLIB = '$libDir'`n"
+# A quoted TOML string, so that any character in the path is safe.
+$libLine = 'LIB = "' + $libDir.Replace('\', '\\').Replace('"', '\"') + '"'
+if (Test-Path $localConfig) {
+    # The file may hold other settings of this machine: change the LIB line only.
+    $lines = @(Get-Content $localConfig)
+    if ($lines -match '^\s*LIB\s*=') {
+        $lines = $lines -replace '^\s*LIB\s*=.*$', $libLine
+    }
+    elseif ($lines -contains '[env]') {
+        $lines = $lines | ForEach-Object { $_; if ($_ -eq '[env]') { $libLine } }
+    }
+    else {
+        $lines += '', '[env]', $libLine
+    }
+    Set-Content $localConfig $lines
+}
+else {
+    Set-Content $localConfig "# Written by tools/setup-windows.ps1. Not committed.`n[env]`n$libLine`n"
+}
 Write-Host "setup-windows: wrote $localConfig"
 Write-Host "setup-windows: LIB = $libDir"
 
