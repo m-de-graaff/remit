@@ -1,0 +1,2 @@
+# One line-ending style on every OS, so files built on Windows and in CI match.
+* text=auto eol=lf
