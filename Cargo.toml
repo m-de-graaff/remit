@@ -1,6 +1,9 @@
 [workspace]
 resolver = "3"
-members = ["crates/kcore"]
+members = ["crates/kcore", "kernel", "xtask"]
+# `cargo build` and `cargo test` only touch crates that build for the host.
+# The kernel builds for x86_64-unknown-none and is built by `cargo xtask`.
+default-members = ["crates/kcore", "xtask"]
 
 [workspace.package]
 version = "0.1.0"
@@ -8,3 +11,11 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/m-de-graaff/remit"
 publish = false
+
+# The kernel cannot unwind. Setting this for every crate also lets
+# `cargo check --workspace`, which editors run, check the kernel on the host.
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
