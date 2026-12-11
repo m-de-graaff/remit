@@ -1,2 +1,9 @@
 # Machine-specific settings, written by tools/setup-windows.ps1. Not committed.
 include = [{ path = "local.toml", optional = true }]
+
+[alias]
+xtask = "run --quiet --package xtask --"
+
+[target.x86_64-unknown-none]
+# The kernel is linked at a fixed address (see kernel/linker.ld).
+rustflags = ["-C", "relocation-model=static"]
