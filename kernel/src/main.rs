@@ -13,12 +13,14 @@ mod qemu;
 #[cfg(feature = "selftest")]
 mod selftest;
 mod serial;
+mod time;
 
 use core::panic::PanicInfo;
 
 /// Limine jumps here in 64-bit mode with paging on and interrupts off.
 #[unsafe(no_mangle)]
 extern "C" fn kmain() -> ! {
+    time::mark_entry();
     serial::init();
     assert!(
         limine::base_revision_supported(),
@@ -26,6 +28,7 @@ extern "C" fn kmain() -> ! {
     );
     cpu::init();
     mem::init();
+    time::report_boot();
 
     #[cfg(feature = "selftest")]
     selftest::run();

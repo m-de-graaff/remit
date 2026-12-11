@@ -69,6 +69,22 @@ impl MemmapResponse {
     }
 }
 
+#[repr(C)]
+pub struct BootloaderPerformanceResponse {
+    pub revision: u64,
+    /// All three are microseconds relative to the same arbitrary point.
+    pub reset_usec: u64,
+    pub init_usec: u64,
+    pub exec_usec: u64,
+}
+
+#[repr(C)]
+pub struct TscFrequencyResponse {
+    pub revision: u64,
+    /// Ticks per second of the counter read by `rdtsc`.
+    pub frequency: u64,
+}
+
 struct BaseRevisionTag(UnsafeCell<[u64; 3]>);
 
 // SAFETY: written once by the bootloader before any kernel code runs.
@@ -98,6 +114,16 @@ pub static HHDM: Request<HhdmResponse> = Request::new([0x48dcf1cb8ad2b852, 0x639
 #[used]
 #[unsafe(link_section = ".requests")]
 pub static MEMMAP: Request<MemmapResponse> = Request::new([0x67cf3d9d378a806f, 0xe304acdfc50c3c62]);
+
+#[used]
+#[unsafe(link_section = ".requests")]
+pub static BOOTLOADER_PERFORMANCE: Request<BootloaderPerformanceResponse> =
+    Request::new([0x6b50ad9bf36d13ad, 0xdc4c7e88fc759e17]);
+
+#[used]
+#[unsafe(link_section = ".requests")]
+pub static TSC_FREQUENCY: Request<TscFrequencyResponse> =
+    Request::new([0x10f2ee1d87d195e4, 0xf747a2b78f6ddb31]);
 
 #[used]
 #[unsafe(link_section = ".requests_end_marker")]
