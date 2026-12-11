@@ -21,6 +21,7 @@ extern "C" fn kmain() -> ! {
         limine::base_revision_supported(),
         "bootloader does not support Limine base revision 6"
     );
+    cpu::init();
 
     #[cfg(feature = "selftest")]
     selftest::run();
