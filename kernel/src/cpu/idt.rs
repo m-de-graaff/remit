@@ -42,6 +42,7 @@ pub struct TrapFrame {
 }
 
 const BREAKPOINT: u64 = 3;
+const DOUBLE_FAULT: u64 = 8;
 const PAGE_FAULT: u64 = 14;
 
 static BREAKPOINTS: AtomicU64 = AtomicU64::new(0);
@@ -53,10 +54,19 @@ pub fn breakpoint_count() -> u64 {
 }
 
 extern "C" fn trap_dispatch(frame: &mut TrapFrame) {
+    // The double-fault self-test causes one on purpose and resumes after it.
+    #[cfg(feature = "selftest")]
+    if frame.vector == DOUBLE_FAULT && tests::resume_after_expected_double_fault(frame) {
+        return;
+    }
     match frame.vector {
         BREAKPOINT => {
             BREAKPOINTS.fetch_add(1, Ordering::Relaxed);
         }
+        DOUBLE_FAULT => panic!(
+            "double fault at rip {:#x} with rsp {:#x}",
+            frame.rip, frame.rsp
+        ),
         PAGE_FAULT => panic!(
             "page fault accessing {:#x} (error {:#x}) at rip {:#x}",
             Cr2::read_raw(),
@@ -210,11 +220,11 @@ impl Gate {
         reserved: 0,
     };
 
-    fn new(handler: u64, selector: u16) -> Gate {
+    fn new(handler: u64, selector: u16, ist: u8) -> Gate {
         Gate {
             offset_low: handler as u16,
             selector,
-            ist: 0,      // stay on the stack that was in use
+            ist,
             flags: 0x8e, // present, ring 0, interrupt gate (interrupts off on entry)
             offset_mid: (handler >> 16) as u16,
             offset_high: (handler >> 32) as u32,
@@ -236,7 +246,12 @@ pub fn init() {
         let selector = gdt::kernel_code_selector();
         let mut idt = [Gate::MISSING; 256];
         for &(vector, stub) in STUBS {
-            idt[vector as usize] = Gate::new(stub as usize as u64, selector);
+            let ist = if vector as u64 == DOUBLE_FAULT {
+                gdt::DOUBLE_FAULT_IST
+            } else {
+                0
+            };
+            idt[vector as usize] = Gate::new(stub as usize as u64, selector, ist);
         }
         idt
     });
@@ -253,6 +268,8 @@ pub fn init() {
 
 #[cfg(feature = "selftest")]
 pub mod tests {
+    use core::sync::atomic::AtomicBool;
+
     use super::*;
 
     pub fn breakpoint_returns() {
@@ -265,5 +282,60 @@ pub mod tests {
         // 15 saved registers + vector + error + the CPU's 5 words.
         assert_eq!(size_of::<TrapFrame>(), 22 * 8);
         assert_eq!(size_of::<Gate>(), 16);
+    }
+
+    static EXPECTING_DOUBLE_FAULT: AtomicBool = AtomicBool::new(false);
+    static RESUME_RIP: AtomicU64 = AtomicU64::new(0);
+    static RESUME_RSP: AtomicU64 = AtomicU64::new(0);
+    static DOUBLE_FAULT_FRAME: AtomicU64 = AtomicU64::new(0);
+
+    /// Called by `trap_dispatch` on a double fault. When the test below
+    /// caused it, records where the handler's stack is and sends the CPU
+    /// back to the test. Returns false for any other double fault.
+    pub(super) fn resume_after_expected_double_fault(frame: &mut TrapFrame) -> bool {
+        if !EXPECTING_DOUBLE_FAULT.swap(false, Ordering::Relaxed) {
+            return false;
+        }
+        DOUBLE_FAULT_FRAME.store(frame as *const TrapFrame as u64, Ordering::Relaxed);
+        frame.rip = RESUME_RIP.load(Ordering::Relaxed);
+        frame.rsp = RESUME_RSP.load(Ordering::Relaxed);
+        true
+    }
+
+    /// Points the stack at unmapped memory and pushes. The push page-faults,
+    /// the CPU cannot push the page fault's frame either, and that makes a
+    /// double fault. Only a handler with its own stack can run from there.
+    pub fn double_fault_runs_on_its_own_stack() {
+        // A valid address that neither Limine nor the kernel maps.
+        const UNMAPPED: u64 = 0xffff_e000_0000_1000;
+
+        EXPECTING_DOUBLE_FAULT.store(true, Ordering::Relaxed);
+        // SAFETY: the double-fault handler puts `rsp` back and resumes at
+        // label 2 with every other register as it was at the `push`.
+        unsafe {
+            asm!(
+                "lea {scratch}, [rip + 2f]",
+                "mov [rip + {resume_rip}], {scratch}",
+                "mov [rip + {resume_rsp}], rsp",
+                "mov rsp, {unmapped}",
+                "push rax",
+                "2:",
+                scratch = out(reg) _,
+                unmapped = in(reg) UNMAPPED,
+                resume_rip = sym RESUME_RIP,
+                resume_rsp = sym RESUME_RSP,
+            );
+        }
+        assert!(
+            !EXPECTING_DOUBLE_FAULT.load(Ordering::Relaxed),
+            "the push did not cause a double fault"
+        );
+
+        let frame = DOUBLE_FAULT_FRAME.load(Ordering::Relaxed);
+        let stack = gdt::double_fault_stack();
+        assert!(
+            stack.contains(&frame),
+            "double-fault handler ran at {frame:#x}, outside its stack {stack:#x?}"
+        );
     }
 }

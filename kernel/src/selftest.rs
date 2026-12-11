@@ -19,6 +19,10 @@ const TESTS: &[Test] = &[
         name: "cpu: trap frame matches the stub pushes",
         run: cpu::idt::tests::trap_frame_matches_the_stub_pushes,
     },
+    Test {
+        name: "cpu: double fault runs on its own stack",
+        run: cpu::idt::tests::double_fault_runs_on_its_own_stack,
+    },
 ];
 
 pub fn run() -> ! {
