@@ -7,6 +7,8 @@ mod cpu;
 mod limine;
 #[cfg(feature = "selftest")]
 mod qemu;
+#[cfg(feature = "selftest")]
+mod selftest;
 mod serial;
 
 use core::panic::PanicInfo;
@@ -20,10 +22,8 @@ extern "C" fn kmain() -> ! {
         "bootloader does not support Limine base revision 6"
     );
 
-    // Until the self-test runner exists, a test build only proves that the
-    // kernel boots.
     #[cfg(feature = "selftest")]
-    qemu::exit(qemu::ExitCode::Success);
+    selftest::run();
 
     #[cfg(not(feature = "selftest"))]
     {
