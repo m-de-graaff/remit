@@ -8,7 +8,66 @@
 
 use core::cell::UnsafeCell;
 
+const COMMON_MAGIC: [u64; 2] = [0xc7b1dd30df4c8b88, 0x0a82e883a194f07b];
 const BASE_REVISION: u64 = 6;
+
+#[repr(C)]
+pub struct Request<T: 'static> {
+    id: [u64; 4],
+    revision: u64,
+    response: UnsafeCell<*const T>,
+}
+
+// SAFETY: the bootloader writes `response` once, before any kernel code runs.
+unsafe impl<T> Sync for Request<T> {}
+
+impl<T> Request<T> {
+    const fn new(id: [u64; 2]) -> Self {
+        Self {
+            id: [COMMON_MAGIC[0], COMMON_MAGIC[1], id[0], id[1]],
+            revision: 0,
+            response: UnsafeCell::new(core::ptr::null()),
+        }
+    }
+
+    /// `None` when the bootloader did not answer this request.
+    pub fn response(&self) -> Option<&'static T> {
+        // SAFETY: the pointer is null or points at a response that lives in
+        // bootloader-reclaimable memory, which the kernel never frees.
+        unsafe { self.response.get().read_volatile().as_ref() }
+    }
+}
+
+#[repr(C)]
+pub struct HhdmResponse {
+    pub revision: u64,
+    /// Virtual address at which physical address 0 is mapped.
+    pub offset: u64,
+}
+
+pub const MEMMAP_USABLE: u64 = 0;
+
+#[repr(C)]
+pub struct MemmapEntry {
+    pub base: u64,
+    pub length: u64,
+    pub kind: u64,
+}
+
+#[repr(C)]
+pub struct MemmapResponse {
+    pub revision: u64,
+    entry_count: u64,
+    entries: *const &'static MemmapEntry,
+}
+
+impl MemmapResponse {
+    pub fn entries(&self) -> &'static [&'static MemmapEntry] {
+        // SAFETY: the bootloader guarantees `entries` points at `entry_count`
+        // valid entry pointers.
+        unsafe { core::slice::from_raw_parts(self.entries, self.entry_count as usize) }
+    }
+}
 
 struct BaseRevisionTag(UnsafeCell<[u64; 3]>);
 
@@ -31,6 +90,14 @@ static BASE_REVISION_TAG: BaseRevisionTag = BaseRevisionTag(UnsafeCell::new([
     0x6a7b384944536bdc,
     BASE_REVISION,
 ]));
+
+#[used]
+#[unsafe(link_section = ".requests")]
+pub static HHDM: Request<HhdmResponse> = Request::new([0x48dcf1cb8ad2b852, 0x63984e959a98244b]);
+
+#[used]
+#[unsafe(link_section = ".requests")]
+pub static MEMMAP: Request<MemmapResponse> = Request::new([0x67cf3d9d378a806f, 0xe304acdfc50c3c62]);
 
 #[used]
 #[unsafe(link_section = ".requests_end_marker")]

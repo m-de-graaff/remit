@@ -3,7 +3,7 @@
 //! They run at boot on the real (emulated) hardware, after all init. A failed
 //! assertion panics, and the panic handler ends QEMU with a failure status.
 
-use crate::{cpu, kprint, kprintln, qemu};
+use crate::{cpu, kprint, kprintln, mem, qemu};
 
 struct Test {
     name: &'static str,
@@ -22,6 +22,18 @@ const TESTS: &[Test] = &[
     Test {
         name: "cpu: double fault runs on its own stack",
         run: cpu::idt::tests::double_fault_runs_on_its_own_stack,
+    },
+    Test {
+        name: "mem: frames are distinct and writable",
+        run: mem::tests::frames_are_distinct_and_writable,
+    },
+    Test {
+        name: "mem: mapped page reaches its frame",
+        run: mem::tests::mapped_page_reaches_its_frame,
+    },
+    Test {
+        name: "mem: heap allocates and reuses",
+        run: mem::tests::heap_allocates_and_reuses,
     },
 ];
 
