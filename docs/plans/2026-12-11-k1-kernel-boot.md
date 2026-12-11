@@ -32,6 +32,26 @@ Not checked:
 
 Treat the plan as a hypothesis. Where a step's result differs from what is written, stop and find out why before going on.
 
+## Changed after the first execution
+
+The plan was executed once, on 2026-12-11, and every step gave the result written here. Two things changed afterwards:
+
+- **GitHub Actions has run.** The check `Lint, host tests and boot test` passed on every push of pull request 1, with QEMU 8.2.2. The `gh` outputs quoted in Task 4 matched what appeared.
+- **A code review led to six fixes** in `xtask/src/main.rs` (Task 2) and `tools/setup-windows.ps1` (Task 1). The two file blocks in this plan now hold the fixed files. In the first execution the fixes are a separate, eleventh commit: `fix(xtask): harden the boot runner and the Windows setup script`.
+
+The fixes, and how each was checked on this PC:
+
+| Fix | Checked by |
+|---|---|
+| Serial and cargo output is read as bytes, so a byte that is not UTF-8 cannot end the reading early and defeat the 120 s timeout | A unit test in `xtask` (`cargo test --package xtask`). The hang itself was not reproduced |
+| Limine is fetched again when `target/limine` is not at `LIMINE_COMMIT` | Moving `target/limine` to another commit, then `cargo xtask build` |
+| A second boot is refused while the `cargo xtask` that owns the `remit-qemu` container is alive; a container whose owner is gone is still removed | Two boots at once, then stopping the first `xtask` and booting again |
+| The kernel is copied from `CARGO_TARGET_DIR` when that is set. A `build.target-dir` in a cargo config is not read | A build with the variable set |
+| An exit status other than 33, 35 and 0 is reported as a QEMU or Docker failure, not as a failed self-test | Not triggered; it compiles and lints |
+| `setup-windows.ps1` changes only the `LIB` line of an existing `.cargo/local.toml` | Running it on a file with other settings, and with no file |
+
+`cargo xtask lint`, `cargo xtask test` and `cargo xtask run` were run again with the fixed files, on this PC and in CI. The tasks were not executed again from an empty folder with the new blocks.
+
 ## This PC
 
 Three things about the PC at `C:\Development\Remit` shaped this plan. Each was reproduced on 2026-12-11.
@@ -295,7 +315,25 @@ if (-not $libDir) {
     throw 'setup-windows: no Visual Studio install has the x64 C++ libraries. Open Visual Studio Installer, choose Modify, and add the workload "Desktop development with C++".'
 }
 
-Set-Content $localConfig "# Written by tools/setup-windows.ps1. Not committed.`n[env]`nLIB = '$libDir'`n"
+# A quoted TOML string, so that any character in the path is safe.
+$libLine = 'LIB = "' + $libDir.Replace('\', '\\').Replace('"', '\"') + '"'
+if (Test-Path $localConfig) {
+    # The file may hold other settings of this machine: change the LIB line only.
+    $lines = @(Get-Content $localConfig)
+    if ($lines -match '^\s*LIB\s*=') {
+        $lines = $lines -replace '^\s*LIB\s*=.*$', $libLine
+    }
+    elseif ($lines -contains '[env]') {
+        $lines = $lines | ForEach-Object { $_; if ($_ -eq '[env]') { $libLine } }
+    }
+    else {
+        $lines += '', '[env]', $libLine
+    }
+    Set-Content $localConfig $lines
+}
+else {
+    Set-Content $localConfig "# Written by tools/setup-windows.ps1. Not committed.`n[env]`n$libLine`n"
+}
 Write-Host "setup-windows: wrote $localConfig"
 Write-Host "setup-windows: LIB = $libDir"
 
@@ -877,7 +915,7 @@ publish.workspace = true
 
 use std::env;
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::mpsc;
@@ -893,6 +931,9 @@ const KERNEL_TARGET: &str = "x86_64-unknown-none";
 /// Built from `tools/qemu/Dockerfile`. Raise the number when that file changes.
 const QEMU_IMAGE: &str = "remit-qemu:1";
 const QEMU_CONTAINER: &str = "remit-qemu";
+/// The container carries the id of the `cargo xtask` process that started it.
+const OWNER_LABEL: &str = "remit.owner";
+const OWNER_FORMAT: &str = "{{index .Config.Labels \"remit.owner\"}}";
 const DOCKER_OVMF_CODE: &str = "/usr/share/OVMF/OVMF_CODE_4M.fd";
 const DOCKER_OVMF_VARS: &str = "/usr/share/OVMF/OVMF_VARS_4M.fd";
 
@@ -957,6 +998,43 @@ fn quiet(command: &mut Command) -> bool {
         .is_ok_and(|status| status.success())
 }
 
+/// Calls `each` with every line of `stream` until the stream ends. Bytes that
+/// are not UTF-8 are replaced, so odd output never ends the reading early.
+fn for_each_line(stream: impl Read, mut each: impl FnMut(&str)) {
+    let mut reader = BufReader::new(stream);
+    let mut bytes = Vec::new();
+    loop {
+        bytes.clear();
+        match reader.read_until(b'\n', &mut bytes) {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+        let line = String::from_utf8_lossy(&bytes);
+        each(line.trim_end_matches(['\r', '\n']));
+    }
+}
+
+/// Where cargo puts what it builds: `CARGO_TARGET_DIR` when set, else `target`.
+fn target_dir() -> PathBuf {
+    match env::var_os("CARGO_TARGET_DIR") {
+        // A relative path counts from the root, where every cargo command runs.
+        Some(dir) => root().join(dir),
+        None => root().join("target"),
+    }
+}
+
+/// True when a process with this id is running on this machine.
+fn process_alive(pid: u32) -> bool {
+    if cfg!(windows) {
+        Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+            .output()
+            .is_ok_and(|output| String::from_utf8_lossy(&output.stdout).contains(&pid.to_string()))
+    } else {
+        quiet(Command::new("kill").args(["-0", &pid.to_string()]))
+    }
+}
+
 /// Runs a cargo command that compiles the kernel and its dependencies.
 ///
 /// On some Windows PCs the build script of the `rustversion` crate crashes at
@@ -972,11 +1050,11 @@ fn kernel_cargo(args: &[&str], what: &str) -> Result<()> {
             .map_err(|error| format!("could not start {what}: {error}"))?;
         let stderr = child.stderr.take().expect("stderr was piped");
         let mut build_script_crashed = false;
-        for line in BufReader::new(stderr).lines().map_while(|line| line.ok()) {
+        for_each_line(stderr, |line| {
             eprintln!("{line}");
             build_script_crashed |=
                 line.contains("build-script-build") && line.contains("STATUS_ACCESS_VIOLATION");
-        }
+        });
         let status = child
             .wait()
             .map_err(|error| format!("waiting for {what}: {error}"))?;
@@ -1017,7 +1095,7 @@ fn build_image(selftest: bool) -> Result<PathBuf> {
     copy(limine.join("BOOTX64.EFI"), boot_dir.join("BOOTX64.EFI"))?;
     copy(root.join("boot/limine.conf"), boot_dir.join("limine.conf"))?;
     copy(
-        root.join("target")
+        target_dir()
             .join(KERNEL_TARGET)
             .join("release/remit-kernel"),
         root.join(&esp).join("remit-kernel"),
@@ -1028,7 +1106,16 @@ fn build_image(selftest: bool) -> Result<PathBuf> {
 /// Fetches the Limine binaries into `target/limine`, once, and returns the folder.
 fn fetch_limine() -> Result<PathBuf> {
     let limine = root().join("target/limine");
-    if limine.join("BOOTX64.EFI").exists() {
+    // The commit that is checked out there now, so that a changed
+    // LIMINE_COMMIT is fetched and an old copy is not reused.
+    let fetched = Command::new("git")
+        .arg("-C")
+        .arg(&limine)
+        .args(["rev-parse", "HEAD"])
+        .stderr(Stdio::null())
+        .output()
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string());
+    if limine.join("BOOTX64.EFI").exists() && fetched.is_ok_and(|commit| commit == LIMINE_COMMIT) {
         return Ok(limine);
     }
     println!("xtask: fetching Limine {LIMINE_VERSION}");
@@ -1211,7 +1298,21 @@ fn docker_qemu() -> Result<Qemu> {
             "docker build",
         )?;
     }
-    // A container left by an interrupted run would block the name.
+    // A container left by an interrupted run would block the name. One whose
+    // `cargo xtask` is still running belongs to a boot in progress.
+    let owner = docker()
+        .args(["inspect", "--format", OWNER_FORMAT, QEMU_CONTAINER])
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .and_then(|output| String::from_utf8_lossy(&output.stdout).trim().parse().ok());
+    if let Some(pid) = owner
+        && process_alive(pid)
+    {
+        return Err(format!(
+            "another cargo xtask boot is running (process {pid}): wait for it or stop it"
+        ));
+    }
     quiet(docker().args(["rm", "--force", QEMU_CONTAINER]));
     Ok(Qemu::Docker)
 }
@@ -1238,6 +1339,9 @@ fn qemu_command(qemu: &Qemu, esp: &Path) -> Command {
         Qemu::Docker => {
             let mut command = docker();
             command.args(["run", "--rm", "--init", "--name", QEMU_CONTAINER]);
+            command
+                .arg("--label")
+                .arg(format!("{OWNER_LABEL}={}", std::process::id()));
             command
                 .arg("--volume")
                 .arg(format!("{}:/esp:ro", root().join(esp).display()));
@@ -1286,7 +1390,7 @@ fn boot(esp: &Path, timeout: Option<Duration>) -> Result<Option<i32>> {
     let stdout = child.stdout.take().expect("stdout was piped");
     let (done, finished) = mpsc::channel();
     let reader = thread::spawn(move || {
-        for line in BufReader::new(stdout).lines().map_while(|line| line.ok()) {
+        for_each_line(stdout, |line| {
             println!("{line}");
             if line.contains("remit: ready") {
                 println!(
@@ -1294,7 +1398,7 @@ fn boot(esp: &Path, timeout: Option<Duration>) -> Result<Option<i32>> {
                     started.elapsed().as_millis()
                 );
             }
-        }
+        });
         let _ = done.send(());
     });
 
@@ -1340,8 +1444,10 @@ fn test() -> Result<()> {
              (QEMU exit status 0). A fault the kernel could not handle does this"
                 .to_string(),
         ),
+        // The kernel can only end QEMU with the two statuses above.
         Some(code) => Err(format!(
-            "kernel self-tests failed (QEMU exit status {code})"
+            "QEMU or Docker failed before the kernel reported a result (exit status {code}). \
+             This is not a self-test result; its own error is in the lines above"
         )),
         None => Err(format!(
             "kernel self-tests timed out after {} s",
@@ -1370,6 +1476,20 @@ fn lint() -> Result<()> {
     }
     println!("xtask: lint passed");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn for_each_line_reads_past_bytes_that_are_not_utf8() {
+        let mut lines = Vec::new();
+        for_each_line(&b"first\r\nbad \xff byte\nlast"[..], |line| {
+            lines.push(line.to_string())
+        });
+        assert_eq!(lines, ["first", "bad \u{fffd} byte", "last"]);
+    }
 }
 ```
 
@@ -4540,7 +4660,7 @@ Merging the pull request is the author's decision, not a step of this plan.
 - [ ] `cargo xtask run` prints both `boot:` lines and `remit: ready`.
 - [ ] `cargo xtask lint` ends with `xtask: lint passed`.
 - [ ] `gh pr checks` shows `Lint, host tests and boot test` with `pass` for the last commit.
-- [ ] `git status --short` prints nothing, and `git log --oneline main..HEAD` shows the ten commits of this plan.
+- [ ] `git status --short` prints nothing, and `git log --oneline main..HEAD` shows the ten commits of this plan. The first execution has an eleventh; see "Changed after the first execution".
 
 | K1 requirement | Task |
 |---|---|
@@ -4562,7 +4682,7 @@ Merging the pull request is the author's decision, not a step of this plan.
 | `xtask: kernel self-tests timed out after 120 s` | The kernel hangs before it reports a result | Read the last serial line; the hang is right after it |
 | `xtask: kernel self-tests failed: the machine reset ...` | A fault with no working handler (triple fault) | Read the last serial line; the fault is right after it |
 | `xtask: kernel self-tests failed (the kernel panicked)` | An assertion or a CPU exception | Read the `KERNEL PANIC:` line above it |
-| `docker: Error response from daemon: Conflict. The container name "/remit-qemu" is already in use` | Two `cargo xtask` boots at the same time | Wait for the other one, or `docker rm --force remit-qemu` |
+| `xtask: another cargo xtask boot is running (process N): wait for it or stop it` | Two `cargo xtask` boots at the same time | Wait for the other one, or end process N |
 | `error: toolchain '1.97.1-...' is not installed` | rustup is set not to install toolchains by itself | `rustup toolchain install` |
 | A change to `tools/qemu/Dockerfile` has no effect | The image `remit-qemu:1` already exists | Raise the number in `QEMU_IMAGE` in `xtask/src/main.rs` |
 
